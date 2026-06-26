@@ -1118,6 +1118,7 @@ class AttnProcessor2_0:
         encoder_hidden_states=None,
         attention_mask=None,
         temb=None,
+        posemb: Optional = None,
     ):
         residual = hidden_states
 
@@ -1129,6 +1130,14 @@ class AttnProcessor2_0:
         if input_ndim == 4:
             batch_size, channel, height, width = hidden_states.shape
             hidden_states = hidden_states.view(batch_size, channel, height * width).transpose(1, 2)
+
+        if posemb is not None:
+            # turn 2d attention into multiview attention (CaPE 6DoF) — ported from
+            # XFormersAttnProcessor so EscherNet runs WITHOUT xformers (torch SDPA path).
+            self_attn = encoder_hidden_states is None
+            [p_out, p_out_inv], [p_in, p_in_inv] = posemb
+            t_out, t_in = p_out.shape[1], p_in.shape[1]
+            hidden_states = einops.rearrange(hidden_states, '(b t_out) l d -> b (t_out l) d', t_out=t_out)
 
         batch_size, sequence_length, _ = (
             hidden_states.shape if encoder_hidden_states is None else encoder_hidden_states.shape
@@ -1154,6 +1163,16 @@ class AttnProcessor2_0:
         key = attn.to_k(encoder_hidden_states)
         value = attn.to_v(encoder_hidden_states)
 
+        # apply 6DoF CaPE to query/key (same as XFormersAttnProcessor, before head split)
+        if posemb is not None:
+            p_out_inv = einops.repeat(p_out_inv, 'b t_out f g -> b (t_out l) f g', l=query.shape[1] // t_out)
+            if self_attn:
+                p_in = einops.repeat(p_out, 'b t_out f g -> b (t_out l) f g', l=query.shape[1] // t_out)
+            else:
+                p_in = einops.repeat(p_in, 'b t_in f g -> b (t_in l) f g', l=key.shape[1] // t_in)
+            query = cape_embed(query, p_out_inv)
+            key = cape_embed(key, p_in)
+
         head_dim = inner_dim // attn.heads
 
         query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
@@ -1174,6 +1193,10 @@ class AttnProcessor2_0:
         hidden_states = attn.to_out[0](hidden_states)
         # dropout
         hidden_states = attn.to_out[1](hidden_states)
+
+        if posemb is not None:
+            # reshape multiview attention back to per-view 2d attention
+            hidden_states = einops.rearrange(hidden_states, 'b (t_out l) d -> (b t_out) l d', t_out=t_out)
 
         if input_ndim == 4:
             hidden_states = hidden_states.transpose(-1, -2).reshape(batch_size, channel, height, width)
